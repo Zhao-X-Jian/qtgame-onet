@@ -106,10 +106,11 @@
   .tools em{font-style:normal; color:var(--hot); font-size:12px; margin-left:2px}
 
   /* 广告入口：用完才亮，不占正常工具栏；只换提示/洗牌，不动时间与通关判定 */
-  .adline{display:flex; align-items:center; gap:6px; margin-top:2px}
-  .adline span{flex:1; font-size:11px; color:var(--dim); line-height:1.4}
-  .adline button{padding:7px 9px; border-radius:9px; background:var(--panel);
-    border:1px solid var(--line); color:var(--hot); font:inherit; font-size:12px; white-space:nowrap; cursor:pointer}
+  /* 窄屏上三个按钮一行放不下：文案独占一行，按钮均分一行，字号收到 11px，不出血 */
+  .adline{display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:2px}
+  .adline span{flex:1 1 100%; font-size:11px; color:var(--dim); line-height:1.4}
+  .adline button{flex:1 1 0; min-width:0; padding:7px 2px; border-radius:9px; background:var(--panel);
+    border:1px solid var(--line); color:var(--hot); font:inherit; font-size:11px; white-space:nowrap; cursor:pointer}
   .adline button:active{background:#3a3128}
   .adline button:disabled{opacity:.35}
   /* 激励视频演示位：未接广告位时顶 3 秒，不拦玩法（照 qtgame-tycoon 的降级约定） */
