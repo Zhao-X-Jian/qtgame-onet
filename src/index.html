@@ -80,9 +80,13 @@
     font-size:calc(var(--bw) / 10 * 0.26); color:#5ea7d8; text-shadow:0 1px 2px rgba(255,255,255,.9)}
   .tile.thaw i{animation:thaw .3s ease}
   @keyframes thaw{0%{transform:scale(1.12); filter:brightness(1.7) saturate(.5)}100%{transform:scale(1)}}
-  .tile.hint i{animation:hint .5s ease infinite alternate}
-  @keyframes hint{from{background:linear-gradient(#fff6e6,#efe0c6); transform:scale(1)}
-    to{background:linear-gradient(#ffe2ac,#f2a33c); transform:scale(1.06)}}
+  // 提示：冷色光环 + 呼吸放大，跟选中的橙色区分开；只描边不换图，图案仍看得清
+  .tile.hint{z-index:3}
+  .tile.hint i{animation:hint .45s ease-in-out infinite alternate}
+  @keyframes hint{from{transform:scale(1); background:linear-gradient(#fff6e6,#efe0c6);
+      box-shadow:0 0 0 0 rgba(90,214,255,0), 0 2px 0 rgba(0,0,0,.25)}
+    to{transform:scale(1.12); background:linear-gradient(#dff6ff,#7fdcff);
+      box-shadow:0 0 0 3px #5ad6ff inset, 0 0 24px 8px rgba(90,214,255,.9), 0 2px 0 rgba(0,0,0,.25)}}
   .tile.gone{pointer-events:none}
   .tile.gone i{animation:gone .2s ease forwards}
   @keyframes gone{to{transform:scale(.2); opacity:0}}
@@ -157,6 +161,7 @@
       <b id="overTitle"></b>
       <p id="overText"></p>
       <div class="btns">
+        <button id="revive" type="button" hidden>看广告复活 · 30 秒</button>
         <button id="again" type="button">再来一局</button>
         <button id="retry" class="ghost" type="button" hidden>重试本关</button>
       </div>
@@ -185,7 +190,10 @@
 
   // ---- 平台开关：构建期注入，运行期只读。ads 关掉或没广告位就退回演示位，玩法照旧 ----
   var FLAGS = window.QT_FLAGS || { ads: false, adUnitId: '' };
+  // 平台对象要另起名：本文件里的 tap(x, y) 是点选函数，直接写 tap 会被它盖住（v0.3.6 前广告、云存档都因此静默失效）
+  var TAP = (typeof window !== 'undefined' && window.tap) || null;
   var AD_LIMIT = 2;   // 每局每种资源最多靠广告补 2 次，封顶防刷；零广告仍可通关
+  var REVIVE_SECS = 30, REVIVE_LIMIT = 1;   // 复活＝看广告换 30 秒，接着当前盘面打；每关 1 次
 
   // ---- 盘面 ----
   var COLS = 8, ROWS = 6;            // 可见格子：48 块，24 对
@@ -212,15 +220,16 @@
   var leftEl = $('left'), timeEl = $('time'), timeBar = $('timeBar');
   var hintBtn = $('hint'), shuffleBtn = $('shuffle'), hintLeftEl = $('hintLeft'), shuffleLeftEl = $('shuffleLeft');
   var over = $('over'), overTitle = $('overTitle'), overText = $('overText');
-  var againBtn = $('again'), retryBtn = $('retry');
+  var againBtn = $('again'), retryBtn = $('retry'), reviveBtn = $('revive');
   var adHintBtn = $('adHint'), adShuffleBtn = $('adShuffle'), adTimeBtn = $('adTime'), adHintText = $('adHintText');
 
   var grid, els, tilesLeft, score, best, combo, lastMatch, timeLeft, timer, lastTick, lastSec;
   var sel, hints, shuffles, running;
   var level = 0, ice = {}, pendingNext = false;
-  var adUsed = { hint: 0, shuffle: 0, time: 0 }, adPending = null;
+  var adUsed = { hint: 0, shuffle: 0, time: 0, revive: 0 }, adPending = null;
+  var bootAt = Date.now();   // 云存档的 playtime 从这次打开算
   var levelSnapshot = null;   // 进本关时的资源快照，供「重试本关」回退
-  var overMode = '';          // 结算卡模式：win / next / lose / resume
+  var overMode = '';          // 结算卡模式：win / next / lose / failed / resume
 
   // ---- 存档：整局状态写 localStorage，关掉页面时间暂停，下次打开接着玩 ----
   function saveGame(failed) {
@@ -231,28 +240,154 @@
     try {
       var snap = [];
       for (var y = 0; y < H; y++) snap.push(grid[y].slice());
-      localStorage.setItem(SAVE_KEY, JSON.stringify({
-        v: 1, failed: !!failed, level: level,
+      var json = JSON.stringify({
+        v: 1, t: Date.now(), failed: !!failed, level: level,
         grid: failed ? [] : snap, ice: failed ? {} : ice,
         tilesLeft: failed ? 0 : tilesLeft, timeLeft: failed ? 0 : timeLeft,
         score: src ? src.score : score, combo: src ? src.combo : combo,
         lastMatch: src ? src.lastMatch : lastMatch,
         hints: src ? src.hints : hints, shuffles: src ? src.shuffles : shuffles,
         adUsed: src ? src.adUsed : adUsed, snapshot: levelSnapshot
-      }));
+      });
+      localStorage.setItem(SAVE_KEY, json);
+      cloudPush(json);        // 云端每分钟只收 1 次，节流与补传都在 cloudPush 里
     } catch (e) {}
   }
+
+  // 存档结构校核：本地与云端回来的是同一份格式，统一在闸里过一遍
+  function checkSave(s) {
+    if (!s || s.v !== 1) return null;
+    if (typeof s.level !== 'number' || s.level < 0 || s.level >= LEVELS.length) return null;
+    if (s.failed) return s;     // 失败档不带盘面，只记卡在哪一关
+    if (!Array.isArray(s.grid) || s.grid.length !== H) return null;
+    return s;
+  }
   function loadGame() {
+    try { return checkSave(JSON.parse(localStorage.getItem(SAVE_KEY) || 'null')); } catch (e) { return null; }
+  }
+  function clearSave() {
+    try { localStorage.removeItem(SAVE_KEY); } catch (e) {}
+    cloudWipe();
+  }
+
+  // ---- 云存档：TapTap 运行时有 tap 全局对象（不用装 SDK），浏览器没有就只留本地 ----
+  // 本地照旧每帧都写，云端按平台限制「每分钟最多上传 1 次」节流，被节流的那次留到窗口结束补传。
+  var CLOUD_NAME = 'qtgame-onet-save';   // 存档名不许带空格与中文（平台校验 400009）
+  var CLOUD_GAP = 60000;
+  var cloud = { uuid: '', at: 0, busy: false, pending: null, timer: null };
+
+  function cloudApi() {
+    if (!TAP) return null;
+    if (typeof TAP.getCloudSaveManager !== 'function' || typeof TAP.getFileSystemManager !== 'function') return null;
+    if (!TAP.env || !TAP.env.USER_DATA_PATH) return null;
     try {
-      var s = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
-      if (!s || s.v !== 1) return null;
-      if (typeof s.level !== 'number' || s.level < 0 || s.level >= LEVELS.length) return null;
-      if (s.failed) return s;     // 失败档不带盘面，只记卡在哪一关
-      if (!Array.isArray(s.grid) || s.grid.length !== H) return null;
-      return s;
+      return {
+        mgr: TAP.getCloudSaveManager(), fs: TAP.getFileSystemManager(),
+        path: TAP.env.USER_DATA_PATH + '/' + CLOUD_NAME + '.json'
+      };
     } catch (e) { return null; }
   }
-  function clearSave() { try { localStorage.removeItem(SAVE_KEY); } catch (e) {} }
+  function cloudMeta() {
+    return {
+      name: CLOUD_NAME,
+      summary: '第 ' + (level + 1) + ' 关 · ' + score + ' 分',
+      playtime: Math.round((Date.now() - bootAt) / 1000)
+    };
+  }
+  function noop() {}
+
+  function cloudPush(text) {
+    var api = cloudApi();
+    if (!api) return;
+    var wait = CLOUD_GAP - (Date.now() - cloud.at);
+    if (cloud.busy || wait > 0) {
+      cloud.pending = text;                      // 留着，等窗口过了再传一次
+      if (!cloud.busy && !cloud.timer) {
+        cloud.timer = setTimeout(function () {
+          cloud.timer = null;
+          var p = cloud.pending; cloud.pending = null;
+          if (p) cloudPush(p);
+        }, wait + 30);
+      }
+      return;
+    }
+    cloud.at = Date.now(); cloud.busy = true;
+    var done = function () { cloud.busy = false; };
+    api.fs.writeFile({
+      filePath: api.path, data: text, encoding: 'utf8',
+      success: function () {
+        var meta = cloudMeta();
+        if (cloud.uuid) {
+          api.mgr.updateArchive({
+            archiveUUID: cloud.uuid, archiveMetaData: meta, archiveFilePath: api.path,
+            success: done,
+            fail: function (err) {
+              // 400002＝云端没这份了（比如被清档），重建一份；其余失败放过，不拦玩法
+              if (err && err.errno === 400002) {
+                api.mgr.createArchive({
+                  archiveMetaData: meta, archiveFilePath: api.path,
+                  success: function (r) { cloud.uuid = (r && r.uuid) || ''; done(); },
+                  fail: done
+                });
+              } else done();
+            }
+          });
+        } else {
+          api.mgr.createArchive({
+            archiveMetaData: meta, archiveFilePath: api.path,
+            success: function (r) { cloud.uuid = (r && r.uuid) || ''; done(); },
+            fail: done
+          });
+        }
+      },
+      fail: done
+    });
+  }
+
+  // 读云端存档：拉列表 → 下载 → 读文件；任何一步不行就当没有，走本地
+  function cloudPull(cb) {
+    var api = cloudApi();
+    if (!api) { cb(null); return; }
+    api.mgr.getArchiveList({
+      success: function (res) {
+        var list = (res && res.saves) || [], hit = null;
+        for (var i = 0; i < list.length; i++) if (list[i].name === CLOUD_NAME) hit = list[i];
+        if (!hit) { cb(null); return; }
+        cloud.uuid = hit.uuid;
+        api.mgr.getArchiveData({
+          archiveUUID: hit.uuid, archiveFileId: hit.fileId, targetFilePath: api.path,
+          success: function (d) {
+            api.fs.readFile({
+              filePath: d.filePath, encoding: 'utf8',
+              success: function (f) { var s = null; try { s = JSON.parse(f.data); } catch (e) {} cb(s); },
+              fail: function () { cb(null); }
+            });
+          },
+          fail: function () { cb(null); }
+        });
+      },
+      fail: function () { cb(null); }
+    });
+  }
+
+  // 通关或新开一局：云端那份也抹掉，别让下次开机把旧进度捞回来
+  function cloudWipe() {
+    var api = cloudApi();
+    if (!api) return;
+    cloud.pending = null;
+    if (cloud.timer) { clearTimeout(cloud.timer); cloud.timer = null; }
+    if (!cloud.uuid) return;
+    var id = cloud.uuid; cloud.uuid = '';
+    try { api.mgr.deleteArchive({ archiveUUID: id, success: noop, fail: noop }); } catch (e) {}
+  }
+
+  // 广告次数统一读一份：老存档没有 revive 字段，缺的按 0 算
+  function readAdUsed(a) {
+    return {
+      hint: (a && a.hint) || 0, shuffle: (a && a.shuffle) || 0,
+      time: (a && a.time) || 0, revive: (a && a.revive) || 0
+    };
+  }
 
   // ---- 声音：全部 WebAudio 现合成，不引音频文件 ----
   // TapTap 包只搬 index.html（scripts/pack-taptap.mjs），放 mp3 进不了包，所以连 BGM 也靠合成。
@@ -730,6 +865,7 @@
     overTitle.textContent = LEVELS.length + ' 关全清';
     overText.textContent = '最后一关用了 ' + (LEVELS[level].secs - left) + ' 秒，剩下的 ' + left + ' 秒折 ' + bonus + ' 分，本局 ' + score + ' 分。';
     over.classList.add('on');
+    paintOver();
   }
 
   // 清空一关不结账：分数与剩余资源带过去，弹一下过关页等玩家点「继续」
@@ -745,6 +881,7 @@
     overText.textContent = '下一关 ' + nx.syms + ' 种图案、' + nx.secs + ' 秒、' + nx.ice + ' 块冰冻，分数照旧带过去。';
     over.classList.add('on');
     saveGame();   // 过关页停在这关的完成态，存档记当前进度，重开能接着进下一关
+    paintOver();
   }
 
   function lose() {
@@ -757,6 +894,15 @@
     overTitle.textContent = '时间到了';
     overText.textContent = '卡在第 ' + (level + 1) + ' 关，还剩 ' + tilesLeft + ' 对没连上，本局 ' + score + ' 分。';
     over.classList.add('on');
+    paintOver();
+  }
+
+  // 结算卡按钮收口：复活只在「时间到了」那张卡上、且本关还没用过时才亮；
+  // 复活亮着时「再来一局」退成次按钮，一张卡只有一主行动。
+  function paintOver() {
+    var canRevive = overMode === 'lose' && adUsed.revive < REVIVE_LIMIT;
+    reviveBtn.hidden = !canRevive;
+    againBtn.classList.toggle('ghost', canRevive);
   }
 
   // ---- 开一局 / 进下一关 ----
@@ -788,14 +934,14 @@
     levelSnapshot = {
       score: score, combo: combo, lastMatch: lastMatch,
       hints: hints, shuffles: shuffles,
-      adUsed: { hint: adUsed.hint, shuffle: adUsed.shuffle, time: adUsed.time }
+      adUsed: readAdUsed(adUsed)
     };
   }
   function restoreSnapshot() {
     if (!levelSnapshot) return;
     score = levelSnapshot.score; combo = levelSnapshot.combo; lastMatch = levelSnapshot.lastMatch;
     hints = levelSnapshot.hints; shuffles = levelSnapshot.shuffles;
-    adUsed = { hint: levelSnapshot.adUsed.hint, shuffle: levelSnapshot.adUsed.shuffle, time: levelSnapshot.adUsed.time };
+    adUsed = readAdUsed(levelSnapshot.adUsed);
     adPending = null;
   }
 
@@ -805,12 +951,13 @@
     level = 0; pendingNext = false;
     score = 0; combo = 1; lastMatch = 0;
     hints = HINTS; shuffles = SHUFFLES;
-    adUsed = { hint: 0, shuffle: 0, time: 0 }; adPending = null;
+    adUsed = readAdUsed(null); adPending = null;
     resetBoard();
     takeSnapshot();
     over.classList.remove('on');
     overMode = '';
     againBtn.textContent = '再来一局'; retryBtn.hidden = true;
+    paintOver();
     beginRun(LEVELS[0].secs);
     saveGame();
     if (ac) bgmStart();      // 首次交互已解锁音频，开局就把 BGM 续上
@@ -825,6 +972,7 @@
     over.classList.remove('on');
     overMode = '';
     againBtn.textContent = '再来一局'; retryBtn.hidden = true;
+    paintOver();
     beginRun(LEVELS[level].secs);
     saveGame();
   }
@@ -836,6 +984,7 @@
     over.classList.remove('on');
     overMode = '';
     againBtn.textContent = '再来一局'; retryBtn.hidden = true;
+    paintOver();
     beginRun(LEVELS[level].secs);
     paint();
     saveGame();
@@ -849,14 +998,14 @@
       level = s.level; pendingNext = true;
       score = s.score; combo = s.combo; lastMatch = s.lastMatch;
       hints = s.hints; shuffles = s.shuffles;
-      adUsed = { hint: s.adUsed.hint, shuffle: s.adUsed.shuffle, time: s.adUsed.time };
+      adUsed = readAdUsed(s.adUsed);
       continueLevel();
       return;
     }
     level = s.level; pendingNext = false;
     score = s.score; combo = s.combo; lastMatch = s.lastMatch;
     hints = s.hints; shuffles = s.shuffles;
-    adUsed = { hint: s.adUsed.hint, shuffle: s.adUsed.shuffle, time: s.adUsed.time }; adPending = null;
+    adUsed = readAdUsed(s.adUsed); adPending = null;
     // 由 grid 重建盘面与 DOM
     for (var y = 0; y < H; y++) for (var x = 0; x < W; x++) grid[y][x] = s.grid[y][x] || 0;
     tilesLayer.innerHTML = '';
@@ -873,12 +1022,13 @@
       levelSnapshot = {
         score: s.snapshot.score, combo: s.snapshot.combo, lastMatch: s.snapshot.lastMatch,
         hints: s.snapshot.hints, shuffles: s.snapshot.shuffles,
-        adUsed: { hint: s.snapshot.adUsed.hint, shuffle: s.snapshot.adUsed.shuffle, time: s.snapshot.adUsed.time }
+        adUsed: readAdUsed(s.snapshot.adUsed)
       };
     } else takeSnapshot();
     over.classList.remove('on');
     overMode = '';
     againBtn.textContent = '再来一局'; retryBtn.hidden = true;
+    paintOver();
     beginRun(Math.max(1, s.timeLeft));
     paint();
     saveGame();
@@ -891,8 +1041,7 @@
   // 官网、本地、未填 id 一律退回 3 秒演示位，玩法不被拦（照 qtgame-tycoon 的降级约定）。
   var rewardedAd = null;
   function platformAdReady() {
-    return !!FLAGS.ads && !!FLAGS.adUnitId &&
-      typeof tap !== 'undefined' && tap && typeof tap.createRewardedVideoAd === 'function';
+    return !!FLAGS.ads && !!FLAGS.adUnitId && !!TAP && typeof TAP.createRewardedVideoAd === 'function';
   }
   function grantAd(kind) {
     adUsed[kind]++;
@@ -905,13 +1054,23 @@
       floatText({ x: 4, y: 3 }, '+15s');
       sfx.clear(1);
     }
+    else if (kind === 'revive') {
+      // 复活：盘面、冰冻、分数原样接着打，只把时间加回去（beginRun 会开工重起计时）
+      over.classList.remove('on');
+      overMode = ''; retryBtn.hidden = true;
+      againBtn.textContent = '再来一局';
+      paintOver();
+      beginRun(REVIVE_SECS);
+      floatText({ x: 4, y: 3 }, '复活 +' + REVIVE_SECS + 's');
+      sfx.stage();
+    }
     paint();
     paintTime();
-    saveGame();
+    saveGame();       // 复活后存档回到「对局中」，不再是失败档
   }
   function ensureAd() {
     if (rewardedAd) return rewardedAd;
-    rewardedAd = tap.createRewardedVideoAd({ adUnitId: FLAGS.adUnitId });
+    rewardedAd = TAP.createRewardedVideoAd({ adUnitId: FLAGS.adUnitId });
     rewardedAd.onClose(function (res) {
       // 不能在这里捕获 kind：ensureAd 在开局 primeAd 时就建好实例，那时 adPending 还是 null。
       // 回调触发时 adPending 已是本次 playAd 设的值，实时读才对。
@@ -928,7 +1087,11 @@
     try { ensureAd().load(); } catch (e) {}
   }
   function playAd(kind) {
-    if (!running || adUsed[kind] >= AD_LIMIT) return;
+    if (adUsed[kind] >= AD_LIMIT) return;
+    // 复活是死后的行动：不停计时、卡上一整张结算卡；其余三种只能在对局中用
+    if (kind === 'revive') {
+      if (running || adUsed.revive >= REVIVE_LIMIT) return;
+    } else if (!running) return;
     if (kind === 'hint' && hints > 0) return;
     if (kind === 'shuffle' && shuffles > 0) return;
     if (kind === 'time' && timeLeft >= 15) return;
@@ -991,8 +1154,13 @@
   adHintBtn.addEventListener('click', function () { playAd('hint'); });
   adShuffleBtn.addEventListener('click', function () { playAd('shuffle'); });
   adTimeBtn.addEventListener('click', function () { playAd('time'); });
+  reviveBtn.addEventListener('click', function () { playAd('revive'); });
 
   $('restart').addEventListener('click', function () { start(); });
+  // 页面被盖住/切后台时再落一次档：云端节流中也会留作待补传
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden && running) saveGame();
+  });
   againBtn.addEventListener('click', function () {
     if (overMode === 'failed') { retryLevel(); return; }        // 失败档主按钮=从卡住的那关重来
     if (overMode === 'resume') { var s = loadGame(); if (s && !s.failed) resumeGame(s); else start(); return; }
@@ -1012,17 +1180,18 @@
   bestEl.textContent = best;
 
   var saved = loadGame();
-  if (saved) {
-    // 弹存档选择：主按钮继续，次按钮「新开一局」
-    level = saved.level;
-    score = saved.score;
-    combo = saved.combo; lastMatch = saved.lastMatch;
-    hints = saved.hints; shuffles = saved.shuffles;
-    adUsed = { hint: saved.adUsed.hint, shuffle: saved.adUsed.shuffle, time: saved.adUsed.time };
+
+  // 存档选择卡：主按钮继续（或从卡住的那关重来），次按钮新开一局
+  function showSaveCard(s) {
+    level = s.level;
+    score = s.score;
+    combo = s.combo; lastMatch = s.lastMatch;
+    hints = s.hints; shuffles = s.shuffles;
+    adUsed = readAdUsed(s.adUsed);
     running = false; pendingNext = false;
-    if (saved.failed) {
+    if (s.failed) {
       // 上次死在这一关：把这一关的牌摆出来，等玩家决定从这关重来还是新开
-      levelSnapshot = saved.snapshot || null;
+      levelSnapshot = s.snapshot || null;
       resetBoard();
       if (!levelSnapshot) takeSnapshot();
       timeLeft = 0;
@@ -1033,19 +1202,42 @@
       overTitle.textContent = '上次卡在第 ' + (level + 1) + ' 关';
       overText.textContent = '本局 ' + score + ' 分。从这关重来，分数回到进关时的 ' + score + ' 分。';
     } else {
-      tilesLeft = saved.tilesLeft;
+      tilesLeft = s.tilesLeft;
       paint();
-      timeEl.textContent = Math.ceil(saved.timeLeft) + 's';
-      timeBar.style.width = Math.min(100, Math.max(0, saved.timeLeft / LEVELS[saved.level].secs * 100)) + '%';
+      timeEl.textContent = Math.ceil(s.timeLeft) + 's';
+      timeBar.style.width = Math.min(100, Math.max(0, s.timeLeft / LEVELS[s.level].secs * 100)) + '%';
       overMode = 'resume';
       againBtn.textContent = '继续上次对局'; retryBtn.hidden = false; retryBtn.textContent = '新开一局';
       overTitle.textContent = '接着玩？';
-      overText.textContent = '上次停在第 ' + (saved.level + 1) + ' 关 · ' + Math.ceil(saved.timeLeft) + ' 秒 · ' + saved.score + ' 分。';
+      overText.textContent = '上次停在第 ' + (s.level + 1) + ' 关 · ' + Math.ceil(s.timeLeft) + ' 秒 · ' + s.score + ' 分。';
     }
     over.classList.add('on');
-  } else {
+    paintOver();
+  }
+
+  if (!cloudApi()) { if (saved) showSaveCard(saved); else start(); return; }
+
+  // TapTap 运行时有云存档：先问云端（最多等 3 秒），本地与云端取时间戳新的一份
+  running = false;
+  againBtn.hidden = true; retryBtn.hidden = true; reviveBtn.hidden = true;
+  overTitle.textContent = '读取云存档';
+  overText.textContent = '正在取上次的进度…';
+  over.classList.add('on');
+  var settled = false;
+  function settle(remote) {
+    if (settled) return;
+    settled = true;
+    againBtn.hidden = false;
+    var r = checkSave(remote);
+    var pick = (r && (!saved || (r.t || 0) > (saved.t || 0))) ? r : saved;
+    if (pick && pick === r) { try { localStorage.setItem(SAVE_KEY, JSON.stringify(r)); } catch (e) {} }
+    else if (pick) cloudPush(JSON.stringify(pick));   // 本地比云端新，顺手把云端补上
+    if (pick) { showSaveCard(pick); return; }
+    over.classList.remove('on');
     start();
   }
+  setTimeout(function () { settle(null); }, 3000);
+  cloudPull(settle);
 })();
 </script>
 </body>
