@@ -1202,8 +1202,19 @@
       retryBtn.hidden = false; retryBtn.textContent = '新开一局';
       overTitle.textContent = '上次卡在第 ' + (level + 1) + ' 关';
       overText.textContent = '本局 ' + score + ' 分。从这关重来，分数回到进关时的 ' + score + ' 分。';
+    } else if (s.tilesLeft > 0) {
+      // 盘面照存档原样摆出来（冰冻、剩余对都在），但时钟先不走，等玩家点「继续」
+      resumeGame(s);
+      stopClock();
+      timeLeft = s.timeLeft;
+      paint(); paintTime();
+      overMode = 'resume';
+      againBtn.textContent = '继续上次对局'; retryBtn.hidden = false; retryBtn.textContent = '新开一局';
+      overTitle.textContent = '接着玩？';
+      overText.textContent = '上次停在第 ' + (s.level + 1) + ' 关 · ' + Math.ceil(s.timeLeft) + ' 秒 · ' + s.score + ' 分。';
     } else {
-      tilesLeft = s.tilesLeft;
+      // 存档停在过关页：这一关的牌本来就清完了，只报进度
+      tilesLeft = 0;
       paint();
       timeEl.textContent = Math.ceil(s.timeLeft) + 's';
       timeBar.style.width = Math.min(100, Math.max(0, s.timeLeft / LEVELS[s.level].secs * 100)) + '%';
